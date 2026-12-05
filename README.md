@@ -12,6 +12,9 @@ Provide `GROQ_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, and
 Vercel frontend origin, including `https://` and without a trailing slash.
 If using a custom frontend domain as well, add both origins separated by a
 comma.
+Set the backend `GOOGLE_CLIENT_ID` to the exact same OAuth client ID as
+`NEXT_PUBLIC_GOOGLE_CLIENT_ID` in the Vercel frontend project, then redeploy
+both services after changing either value.
 
 The Blueprint uses the Dockerfile to install FFmpeg and Khmer fonts, checks
 `/api/health`, and mounts a 1 GB persistent disk at `/app/storage`. Persistent
