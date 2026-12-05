@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: khmer-ai-dubber-api
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    disk:
+      name: khmer-ai-dubber-storage
+      mountPath: /app/storage
+      sizeGB: 1
+    envVars:
+      - key: STORAGE_DIR
+        value: /app/storage
+      - key: MAX_UPLOAD_MB
+        value: "50"
+      - key: JOB_RETENTION_HOURS
+        value: "24"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: LICENSE_SIGNING_SECRET
+        generateValue: true
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_SECRET
+        generateValue: true
