@@ -19,5 +19,7 @@ disks require a paid Render web service. Generated/uploaded files are cleaned
 up after 24 hours.
 
 `MAX_UPLOAD_MB` limits each video upload; it is not the storage quota. The
-current per-video limit is 50 MB. Keep `.env` local; only `.env.example` is
-safe to commit.
+default per-video limit is 500 MB. The current 1 GB persistent disk may not
+have enough headroom for large videos while the source and encoded output
+coexist; increase disk capacity before processing large files regularly.
+Keep `.env` local; only `.env.example` is safe to commit.
