@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 test_storage = tempfile.TemporaryDirectory()
@@ -23,6 +23,19 @@ class AdminLicenseActivationTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.storage.cleanup()
+
+    def test_google_sign_in_upsert_preserves_redeemed_license(self) -> None:
+        key = "TAV-1M-REDEEMED-KEY"
+        expiry = datetime.now(timezone.utc) + timedelta(days=30)
+        self.store.activate("account-1", "1_month", expiry, key)
+
+        signed_in = self.store.save_account(
+            "account-1", "updated@example.com", "Updated Name"
+        )
+
+        self.assertEqual(signed_in["activated_key"], key)
+        self.assertEqual(signed_in["expires_at"], expiry.isoformat())
+        self.assertEqual(signed_in["email"], "updated@example.com")
 
     def test_repeating_activation_id_does_not_extend_plan_twice(self) -> None:
         activation_id = str(uuid.uuid4())
@@ -53,6 +66,43 @@ class AdminLicenseActivationTests(unittest.TestCase):
             self.store.admin_activate("account-1", "6_month", activation_id)
 
         self.assertEqual(raised.exception.status_code, 409)
+
+    def test_admin_renewal_preserves_the_last_redeemed_key(self) -> None:
+        key = "TAV-1M-REDEEMED-KEY"
+        self.store.activate(
+            "account-1",
+            "1_month",
+            datetime.now(timezone.utc) + timedelta(days=30),
+            key,
+        )
+
+        renewed = self.store.admin_activate(
+            "account-1", "1_month", str(uuid.uuid4())
+        )
+
+        self.assertEqual(renewed["activated_key"], key)
+        self.assertEqual(_license_status(renewed)["license_key"], key)
+
+    def test_startup_recovers_key_cleared_by_an_older_admin_activation(self) -> None:
+        key = "TAV-1M-LEGACY-KEY"
+        self.store.activate(
+            "account-1",
+            "1_month",
+            datetime.now(timezone.utc) + timedelta(days=30),
+            key,
+        )
+        self.store.admin_activate("account-1", "1_month", str(uuid.uuid4()))
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE accounts SET activated_key = NULL WHERE account_id = ?",
+                ("account-1",),
+            )
+
+        restored = LicenseStore(self.store.db_path).get_account("account-1")
+
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored["activated_key"], key)
+        self.assertEqual(_license_status(restored)["license_key"], key)
 
 
 if __name__ == "__main__":

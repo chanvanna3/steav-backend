@@ -32,9 +32,13 @@ Changing the configured passcode invalidates existing access sessions. This
 shared gate is separate from Google sign-in and license activation; those
 flows remain in place after the welcome screen.
 
-Google sign-in supports multiple browsers/devices for the same account. Signing
-out removes only that browser's session; suspending an account invalidates all
-of its sessions. The license remains attached to the Google Account ID.
+Google account sessions are remembered in that browser for up to one year.
+Only one device session is active per Google account; signing in on another
+device replaces the previous session without changing the account's license.
+
+Google sign-in and the license are tied to the Google Account ID, not to the
+display name or email address. Signing out removes the current device session;
+suspending an account invalidates its session.
 
 ## Video encoding
 
@@ -70,12 +74,20 @@ inputs and partial output. If a server restart interrupted a job, the active
 job lookup marks it failed so the account can start another job.
 
 The Blueprint uses the Dockerfile to install FFmpeg and Khmer fonts, checks
-`/api/health`, and mounts a 1 GB persistent disk at `/app/storage`. Persistent
+`/api/health`, and mounts a 2 GB persistent disk at `/app/storage`. Persistent
 disks require a paid Render web service. Generated/uploaded files are cleaned
 up after 24 hours.
 
+License accounts and redeemed-key records are stored in SQLite at
+`$STORAGE_DIR/jobs.db`. The `/api/health` response reports
+`persistent_storage_mounted` and `license_database_exists`; both should be
+`true` on the deployed service. If the persistent storage flag is false, align
+the Render disk mount with `STORAGE_DIR` before activating more keys. A disk
+that is newly attached or mounted at a different path will not contain the
+previous database automatically.
+
 `MAX_UPLOAD_MB` limits each video upload; it is not the storage quota. The
-default per-video limit is 500 MB. The current 1 GB persistent disk may not
+default per-video limit is 500 MB. The current 2 GB persistent disk may not
 have enough headroom for large videos while the source and encoded output
 coexist; increase disk capacity before processing large files regularly.
 Keep `.env` local; only `.env.example` is safe to commit.

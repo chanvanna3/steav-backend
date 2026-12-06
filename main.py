@@ -14,9 +14,9 @@ import time
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import aiofiles
 from dotenv import load_dotenv
@@ -75,7 +75,7 @@ SESSION_SECRET = (
     or LICENSE_SIGNING_SECRET
     or secrets.token_hex(32)
 )
-SESSION_TTL_SECONDS = 7 * 24 * 3600
+SESSION_TTL_SECONDS = 365 * 24 * 3600
 APP_ACCESS_TTL_SECONDS = 365 * 24 * 3600
 APP_ACCESS_USER_ID = os.getenv("APP_ACCESS_USER_ID", "").strip()
 APP_ACCESS_PASSCODE = os.getenv("APP_ACCESS_PASSCODE", "")
@@ -95,10 +95,15 @@ class JobStore:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -375,10 +380,15 @@ class LicenseStore:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -452,7 +462,42 @@ class LicenseStore:
                 """,
                 (now,),
             )
+            conn.execute(
+                """
+                DELETE FROM account_sessions
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM account_sessions AS newer
+                    WHERE newer.account_id = account_sessions.account_id
+                      AND (
+                        newer.created_at > account_sessions.created_at
+                        OR (
+                            newer.created_at = account_sessions.created_at
+                            AND newer.session_id > account_sessions.session_id
+                        )
+                      )
+                )
+                """
+            )
             conn.execute("UPDATE accounts SET session_id = NULL WHERE session_id IS NOT NULL")
+            conn.execute(
+                """
+                UPDATE accounts
+                SET activated_key = (
+                    SELECT used_keys.key
+                    FROM used_keys
+                    WHERE used_keys.account_id = accounts.account_id
+                    ORDER BY used_keys.activated_at DESC, used_keys.key DESC
+                    LIMIT 1
+                )
+                WHERE activated_key IS NULL
+                  AND EXISTS (
+                    SELECT 1
+                    FROM used_keys
+                    WHERE used_keys.account_id = accounts.account_id
+                  )
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS admin_activations (
@@ -475,6 +520,10 @@ class LicenseStore:
             conn.execute(
                 "DELETE FROM account_sessions WHERE created_at < ?",
                 (expired_before,),
+            )
+            conn.execute(
+                "DELETE FROM account_sessions WHERE account_id = ?",
+                (account_id,),
             )
             conn.execute(
                 """
@@ -668,7 +717,7 @@ class LicenseStore:
                 conn.execute(
                     """
                     UPDATE accounts
-                    SET plan = ?, expires_at = ?, activated_key = NULL,
+                    SET plan = ?, expires_at = ?,
                         activation_source = 'admin', updated_at = ?
                     WHERE account_id = ?
                     """,
@@ -1110,6 +1159,8 @@ async def health_check() -> dict[str, Any]:
         "google_configured": bool(GOOGLE_CLIENT_ID),
         "google_client_id": GOOGLE_CLIENT_ID,
         "access_gate_enabled": ACCESS_GATE_ENABLED,
+        "persistent_storage_mounted": STORAGE_DIR.is_mount(),
+        "license_database_exists": DB_PATH.is_file(),
     }
 
 
