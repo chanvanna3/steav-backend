@@ -846,15 +846,15 @@ async def merge_and_encode_final_video(
         escaped_srt = _escape_ffmpeg_filter_path(srt_path)
         style = (
             "FontName=Noto Sans Khmer,"
-            "FontSize=17,"
+            "FontSize=20,"
             "PrimaryColour=&H00FFFFFF,"
             "OutlineColour=&H00000000,"
             "BackColour=&H88000000,"
             "BorderStyle=3,"
-            "Outline=1,"
+            "Outline=3,"
             "Shadow=0,"
             "Alignment=2,"
-            "MarginV=48"
+            "MarginV=56"
         )
         video_chain += (
             f";{video_label}subtitles='{escaped_srt}':force_style='{style}'[vout]"
