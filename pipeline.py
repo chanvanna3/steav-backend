@@ -833,7 +833,7 @@ async def process_dubbing_job(
     output_dir: Path,
     groq_api_key: str,
     gemini_api_key: str,
-    max_upload_mb: int = 50,
+    max_upload_mb: int = 500,
     on_progress: ProgressCallback = _noop_progress,
     logo_path: Optional[Path] = None,
 ) -> PipelineResult:

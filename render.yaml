@@ -7,7 +7,7 @@ services:
     disk:
       name: khmer-ai-dubber-storage
       mountPath: /app/storage
-      sizeGB: 1
+      sizeGB: 2
     envVars:
       - key: STORAGE_DIR
         value: /app/storage
@@ -22,7 +22,7 @@ services:
       - key: GOOGLE_CLIENT_ID
         sync: false
       - key: CORS_ORIGINS
-        sync: false
+        value: https://steavfrontend.vercel.app
       - key: LICENSE_SIGNING_SECRET
         generateValue: true
       - key: SESSION_SECRET
