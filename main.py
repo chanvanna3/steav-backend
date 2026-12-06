@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -30,7 +31,7 @@ from fastapi import (
     Header,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -76,6 +77,10 @@ SESSION_SECRET = (
     or secrets.token_hex(32)
 )
 SESSION_TTL_SECONDS = 7 * 24 * 3600
+APP_ACCESS_TTL_SECONDS = 365 * 24 * 3600
+APP_ACCESS_USER_ID = os.getenv("APP_ACCESS_USER_ID", "").strip()
+APP_ACCESS_PASSCODE = os.getenv("APP_ACCESS_PASSCODE", "")
+ACCESS_GATE_ENABLED = bool(APP_ACCESS_USER_ID or APP_ACCESS_PASSCODE)
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 LICENSE_PLAN_CODES = {"1_month": "1M", "6_month": "6M", "12_month": "12M"}
 LICENSE_PLAN_DAYS = {"1_month": 30, "6_month": 183, "12_month": 365}
@@ -338,6 +343,11 @@ site_stats_store = SiteStatsStore(DB_PATH)
 
 class SiteVisitRequest(BaseModel):
     visitor_id: uuid.UUID
+
+
+class AppAccessLoginRequest(BaseModel):
+    user_id: str
+    passcode: str
 
 
 class LicenseStore:
@@ -654,6 +664,7 @@ class SlidingWindowRateLimiter:
 
 activate_rate_limiter = SlidingWindowRateLimiter(max_requests=5, window_seconds=900)
 request_rate_limiter = SlidingWindowRateLimiter(max_requests=3, window_seconds=600)
+app_access_rate_limiter = SlidingWindowRateLimiter(max_requests=8, window_seconds=900)
 _active_dub_accounts_lock = threading.Lock()
 _active_dub_accounts: set[str] = set()
 
@@ -665,6 +676,66 @@ def _b64url_encode(raw: bytes) -> str:
 def _b64url_decode(encoded: str) -> bytes:
     padding = "=" * (-len(encoded) % 4)
     return base64.urlsafe_b64decode(encoded + padding)
+
+
+def _app_access_signing_key() -> bytes:
+    secret = f"{SESSION_SECRET}\0{APP_ACCESS_PASSCODE}".encode("utf-8")
+    return hmac.new(secret, b"$teav-dubber-app-access-v1", hashlib.sha256).digest()
+
+
+def _issue_app_access_token(user_id: str) -> str:
+    payload = json.dumps(
+        {
+            "sub": user_id,
+            "typ": "app_access",
+            "exp": int(time.time()) + APP_ACCESS_TTL_SECONDS,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    body = _b64url_encode(payload)
+    signature = hmac.new(
+        _app_access_signing_key(),
+        body.encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    return f"{body}.{_b64url_encode(signature)}"
+
+
+def _require_app_access_token(token: str) -> None:
+    if not ACCESS_GATE_ENABLED:
+        return
+    if not APP_ACCESS_USER_ID or not APP_ACCESS_PASSCODE:
+        raise HTTPException(
+            status_code=503,
+            detail="Application access credentials are not fully configured.",
+        )
+
+    parts = token.strip().split(".")
+    if len(parts) != 2:
+        raise HTTPException(status_code=401, detail="Application access login required.")
+    body, signature_b64 = parts
+    try:
+        provided_signature = _b64url_decode(signature_b64)
+        claims = json.loads(_b64url_decode(body).decode("utf-8"))
+        body_bytes = body.encode("ascii")
+        expires_at = int(claims.get("exp", 0)) if isinstance(claims, dict) else 0
+    except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError, binascii.Error) as exc:
+        raise HTTPException(status_code=401, detail="Invalid application access token.") from exc
+
+    expected_signature = hmac.new(
+        _app_access_signing_key(),
+        body_bytes,
+        hashlib.sha256,
+    ).digest()
+    if not hmac.compare_digest(provided_signature, expected_signature):
+        raise HTTPException(status_code=401, detail="Invalid application access token.")
+    if (
+        not isinstance(claims, dict)
+        or claims.get("typ") != "app_access"
+        or claims.get("sub") != APP_ACCESS_USER_ID
+        or expires_at < int(time.time())
+    ):
+        raise HTTPException(status_code=401, detail="Application access session expired.")
 
 
 def _issue_session_token(account_id: str, session_id: str) -> str:
@@ -824,6 +895,43 @@ allow_origins = (
     else [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
 )
 
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/outputs", StaticFiles(directory=str(OUTPUTS_DIR)), name="outputs")
+
+
+@app.middleware("http")
+async def require_app_access(request: Request, call_next: Any) -> Any:
+    path = request.url.path
+    public_paths = {
+        "/api/health",
+        "/api/access/login",
+        "/api/stats",
+        "/api/stats/visit",
+    }
+    public_prefixes = (
+        "/api/admin/",
+        "/api/download/",
+        "/api/voice-preview/",
+    )
+    if (
+        not ACCESS_GATE_ENABLED
+        or request.method == "OPTIONS"
+        or not path.startswith("/api/")
+        or path in public_paths
+        or path.startswith(public_prefixes)
+    ):
+        return await call_next(request)
+
+    try:
+        _require_app_access_token(request.headers.get("x-app-access", ""))
+    except HTTPException as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+        )
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allow_origins,
@@ -832,9 +940,6 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Content-Disposition", "Content-Length", "Content-Range", "Accept-Ranges"],
 )
-
-OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-app.mount("/outputs", StaticFiles(directory=str(OUTPUTS_DIR)), name="outputs")
 
 
 async def _run_dubbing_task(
@@ -913,7 +1018,41 @@ async def health_check() -> dict[str, Any]:
         "max_upload_mb": MAX_UPLOAD_MB,
         "google_configured": bool(GOOGLE_CLIENT_ID),
         "google_client_id": GOOGLE_CLIENT_ID,
+        "access_gate_enabled": ACCESS_GATE_ENABLED,
     }
+
+
+@app.post("/api/access/login")
+async def app_access_login(
+    payload: AppAccessLoginRequest,
+    request: Request,
+) -> dict[str, Any]:
+    if not APP_ACCESS_USER_ID or not APP_ACCESS_PASSCODE:
+        raise HTTPException(
+            status_code=503,
+            detail="Application access credentials are not configured on the server.",
+        )
+    client_ip = request.client.host if request.client else "unknown"
+    app_access_rate_limiter.check_and_record(f"ip:{client_ip}")
+    valid_user = hmac.compare_digest(
+        payload.user_id.strip().encode("utf-8"),
+        APP_ACCESS_USER_ID.encode("utf-8"),
+    )
+    valid_passcode = hmac.compare_digest(
+        payload.passcode.encode("utf-8"),
+        APP_ACCESS_PASSCODE.encode("utf-8"),
+    )
+    if not valid_user or not valid_passcode:
+        raise HTTPException(status_code=401, detail="User ID or passcode is incorrect.")
+    return {
+        "access_token": _issue_app_access_token(APP_ACCESS_USER_ID),
+        "expires_in": APP_ACCESS_TTL_SECONDS,
+    }
+
+
+@app.get("/api/access/verify")
+async def verify_app_access() -> dict[str, bool]:
+    return {"ok": True}
 
 
 @app.get("/api/stats")

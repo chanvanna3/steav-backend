@@ -16,6 +16,22 @@ Set the backend `GOOGLE_CLIENT_ID` to the exact same OAuth client ID as
 `NEXT_PUBLIC_GOOGLE_CLIENT_ID` in the Vercel frontend project, then redeploy
 both services after changing either value.
 
+## Shared site login
+
+To show the welcome/login screen, set `APP_ACCESS_USER_ID` and
+`APP_ACCESS_PASSCODE` in the Render service environment, then redeploy the
+backend. These values are checked by the backend; they are not embedded in
+frontend code. The Render Blueprint defaults the user ID to `steav`; choose a
+new, unique passcode directly in Render. Any passcode previously shared in
+chat should be considered exposed and must not be reused. Do not send the new
+passcode in chat or commit it to GitHub. Both values must be set; if either is
+missing, the login gate cannot authenticate users.
+
+The browser remembers a successful login on that device for up to one year.
+Changing the configured passcode invalidates existing access sessions. This
+shared gate is separate from Google sign-in and license activation; those
+flows remain in place after the welcome screen.
+
 ## License administration
 
 The Google Sheets Apps Script can activate a plan directly for an existing
