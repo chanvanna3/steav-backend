@@ -77,6 +77,8 @@ SESSION_SECRET = (
 )
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+LICENSE_PLAN_CODES = {"1_month": "1M", "6_month": "6M", "12_month": "12M"}
+LICENSE_PLAN_DAYS = {"1_month": 30, "6_month": 183, "12_month": 365}
 
 ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
 
@@ -523,7 +525,9 @@ license_store = LicenseStore(DB_PATH)
 def _license_key(account_id: str, plan: str) -> str:
     if not LICENSE_SIGNING_SECRET:
         raise HTTPException(status_code=500, detail="LICENSE_SIGNING_SECRET is not configured.")
-    plan_code = "6M" if plan == "6_month" else "12M"
+    plan_code = LICENSE_PLAN_CODES.get(plan)
+    if not plan_code:
+        raise HTTPException(status_code=400, detail="Invalid plan.")
     payload = f"$teav-dubber|{account_id}|{plan}"
     digest = hmac.new(
         LICENSE_SIGNING_SECRET.encode("utf-8"),
@@ -663,7 +667,7 @@ def _license_status(account: Optional[dict[str, Any]]) -> dict[str, Any]:
     plan = account.get("plan")
     activated_key = str(account.get("activated_key") or "").strip().upper()
     key_valid = False
-    if plan in {"6_month", "12_month"} and activated_key and LICENSE_SIGNING_SECRET:
+    if plan in LICENSE_PLAN_CODES and activated_key and LICENSE_SIGNING_SECRET:
         expected = _license_key(str(account["account_id"]), plan)
         key_valid = hmac.compare_digest(activated_key, expected)
     active = key_valid and expires > datetime.now(timezone.utc)
@@ -905,7 +909,7 @@ async def request_license(
     account = _require_authenticated_account(authorization)
     account_id = str(account["account_id"])
     request_rate_limiter.check_and_record(f"req:{account_id}")
-    if plan not in {"6_month", "12_month"}:
+    if plan not in LICENSE_PLAN_CODES:
         raise HTTPException(status_code=400, detail="Invalid plan.")
     license_store.request_plan(account_id, str(account.get("email") or ""), plan)
     return {"ok": True, "status": "pending"}
@@ -924,20 +928,22 @@ async def activate_license(
     activate_rate_limiter.check_and_record(f"acct:{account_id}")
 
     normalized_key = key.strip().upper()
-    if normalized_key.startswith("TAV-6M-"):
-        plan = "6_month"
-        months = 6
-    elif normalized_key.startswith("TAV-12M-"):
-        plan = "12_month"
-        months = 12
-    else:
+    plan = next(
+        (
+            plan_name
+            for plan_name, plan_code in LICENSE_PLAN_CODES.items()
+            if normalized_key.startswith(f"TAV-{plan_code}-")
+        ),
+        None,
+    )
+    if plan is None:
         raise HTTPException(status_code=400, detail="Invalid license key.")
 
     expected = _license_key(account_id, plan)
     if not hmac.compare_digest(normalized_key, expected):
         raise HTTPException(status_code=400, detail="License key does not belong to this account.")
 
-    expires_at = datetime.now(timezone.utc) + timedelta(days=183 if months == 6 else 365)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=LICENSE_PLAN_DAYS[plan])
     updated_account = license_store.activate(account_id, plan, expires_at, normalized_key)
     return {"ok": True, "license": _license_status(updated_account)}
 
@@ -951,7 +957,7 @@ async def generate_license(
     admin_secret = os.getenv("ADMIN_SECRET", "").strip()
     if not admin_secret or not hmac.compare_digest(x_admin_secret, admin_secret):
         raise HTTPException(status_code=401, detail="Admin authorization required.")
-    if plan not in {"6_month", "12_month"}:
+    if plan not in LICENSE_PLAN_CODES:
         raise HTTPException(status_code=400, detail="Invalid plan.")
     return {"key": _license_key(account_id.strip(), plan), "plan": plan}
 
