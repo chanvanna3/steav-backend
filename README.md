@@ -32,6 +32,13 @@ Changing the configured passcode invalidates existing access sessions. This
 shared gate is separate from Google sign-in and license activation; those
 flows remain in place after the welcome screen.
 
+## Video encoding
+
+The optional Fast Mode uses FFmpeg's `ultrafast` H.264 preset instead of the
+default `veryfast` preset. It can shorten the final encoding step, with larger
+output files as a tradeoff. During encoding, job progress is updated from
+FFmpeg's reported output time.
+
 ## License administration
 
 The Google Sheets Apps Script can activate a plan directly for an existing

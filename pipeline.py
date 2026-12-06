@@ -2,6 +2,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -61,6 +62,7 @@ class DubbingOptions:
     audio_mode: str = "ducking"  # "ducking" | "mute_original"
     burn_subtitles: bool = False
     blur_original_subtitles: bool = False
+    fast_mode: bool = False
     bgm_volume: float = 1.0  # 0.1 to 1.0
     dub_volume: float = 1.15  # 0.5 to 1.6
     ducking_level: str = "medium"  # "light" | "medium" | "strong"
@@ -83,6 +85,19 @@ ProgressCallback = Callable[[int, str], None]
 
 def _noop_progress(_progress: int, _stage: str) -> None:
     return
+
+
+def _encoding_progress_from_time(out_time: str, duration: float) -> Optional[int]:
+    if duration <= 0:
+        return None
+    try:
+        hours, minutes, seconds = out_time.split(":")
+        elapsed = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(elapsed) or elapsed < 0:
+        return None
+    return min(99, max(86, 86 + int(elapsed / duration * 13)))
 
 
 def validate_public_url(raw_url: str) -> str:
@@ -147,6 +162,41 @@ async def run_subprocess(cmd: list[str], error_prefix: str) -> tuple[str, str]:
         tail = "\n".join(stderr.strip().splitlines()[-12:])
         raise RuntimeError(f"{error_prefix} (exit {process.returncode}): {tail}")
     return stdout, stderr
+
+
+async def _run_ffmpeg_with_progress(
+    cmd: list[str],
+    duration: float,
+    on_progress: ProgressCallback,
+) -> None:
+    process = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    last_progress = 86
+
+    async def read_progress() -> None:
+        nonlocal last_progress
+        while line := await process.stdout.readline():
+            progress_line = line.decode("utf-8", errors="replace").strip()
+            key, separator, value = progress_line.partition("=")
+            if key != "out_time" or not separator:
+                continue
+            progress = _encoding_progress_from_time(value, duration)
+            if progress is not None and progress > last_progress:
+                last_progress = progress
+                on_progress(progress, "Merging Video")
+
+    stdout_task = asyncio.create_task(read_progress())
+    stderr_task = asyncio.create_task(process.stderr.read())
+    await asyncio.gather(stdout_task, stderr_task)
+    return_code = await process.wait()
+    stderr = stderr_task.result().decode("utf-8", errors="replace")
+
+    if return_code != 0:
+        tail = "\n".join(stderr.strip().splitlines()[-12:])
+        raise RuntimeError(f"Final video encoding failed (exit {return_code}): {tail}")
 
 
 async def probe_media(media_path: Path) -> dict[str, Any]:
@@ -717,6 +767,9 @@ async def merge_and_encode_final_video(
     logo_x: float = 0.85,
     logo_y: float = 0.15,
     blur_original_subtitles: bool = False,
+    fast_mode: bool = False,
+    video_duration: float = 0,
+    on_progress: ProgressCallback = _noop_progress,
 ) -> Path:
     """Mix audio (ducking or mute) and encode iOS/Android Safari-compatible MP4."""
     filter_parts: list[str] = []
@@ -771,7 +824,8 @@ async def merge_and_encode_final_video(
             "BorderStyle=3,"
             "Outline=1,"
             "Shadow=0,"
-            "MarginV=24"
+            "Alignment=2,"
+            "MarginV=48"
         )
         video_chain += (
             f";{video_label}subtitles='{escaped_srt}':force_style='{style}'[vout]"
@@ -793,6 +847,9 @@ async def merge_and_encode_final_video(
     if logo_path and logo_path.exists():
         cmd.extend(["-loop", "1", "-i", str(logo_path)])
     cmd.extend([
+        "-progress",
+        "pipe:1",
+        "-nostats",
         "-filter_complex",
         filter_complex,
         "-map",
@@ -808,7 +865,7 @@ async def merge_and_encode_final_video(
         "-pix_fmt",
         "yuv420p",
         "-preset",
-        "veryfast",
+        "ultrafast" if fast_mode else "veryfast",
         "-crf",
         "23",
         "-c:a",
@@ -820,7 +877,7 @@ async def merge_and_encode_final_video(
         "-shortest",
         str(output_mp4),
     ])
-    await run_subprocess(cmd, "Final video encoding failed")
+    await _run_ffmpeg_with_progress(cmd, video_duration, on_progress)
     return output_mp4
 
 
@@ -932,6 +989,9 @@ async def process_dubbing_job(
         logo_x=options.logo_x,
         logo_y=options.logo_y,
         blur_original_subtitles=options.blur_original_subtitles,
+        fast_mode=options.fast_mode,
+        video_duration=video_duration,
+        on_progress=on_progress,
     )
 
     on_progress(100, "Completed")
