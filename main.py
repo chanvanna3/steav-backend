@@ -362,6 +362,7 @@ class LicenseStore:
                     plan TEXT,
                     expires_at TEXT,
                     activated_key TEXT,
+                    activation_source TEXT NOT NULL DEFAULT 'license_key',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -392,11 +393,23 @@ class LicenseStore:
             for alter_sql in (
                 "ALTER TABLE accounts ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE accounts ADD COLUMN session_id TEXT",
+                "ALTER TABLE accounts ADD COLUMN activation_source TEXT NOT NULL DEFAULT 'license_key'",
             ):
                 try:
                     conn.execute(alter_sql)
                 except sqlite3.OperationalError:
                     pass
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS admin_activations (
+                    activation_id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    plan TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def set_session(self, account_id: str, session_id: Optional[str]) -> None:
@@ -501,11 +514,88 @@ class LicenseStore:
             conn.execute(
                 """
                 UPDATE accounts
-                SET plan = ?, expires_at = ?, activated_key = ?, updated_at = ?
+                SET plan = ?, expires_at = ?, activated_key = ?,
+                    activation_source = 'license_key', updated_at = ?
                 WHERE account_id = ?
                 """,
                 (plan, expires_at.isoformat(), key, now, account_id),
             )
+            row = conn.execute(
+                """
+                SELECT a.*, u.activated_at
+                FROM accounts a
+                LEFT JOIN used_keys u ON a.activated_key = u.key
+                WHERE a.account_id = ?
+                """,
+                (account_id,),
+            ).fetchone()
+            conn.commit()
+        return dict(row)
+
+    def admin_activate(
+        self, account_id: str, plan: str, activation_id: str
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_activation = conn.execute(
+                """
+                SELECT account_id, plan
+                FROM admin_activations
+                WHERE activation_id = ?
+                """,
+                (activation_id,),
+            ).fetchone()
+            if existing_activation:
+                if (
+                    existing_activation["account_id"] != account_id
+                    or existing_activation["plan"] != plan
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="This activation ID was already used for a different request.",
+                    )
+            else:
+                account = conn.execute(
+                    "SELECT expires_at, revoked FROM accounts WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                if not account:
+                    raise HTTPException(status_code=404, detail="Account not found.")
+                if account["revoked"]:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Cannot activate a suspended account.",
+                    )
+
+                starts_at = now
+                if account["expires_at"]:
+                    current_expiry = datetime.fromisoformat(account["expires_at"])
+                    if current_expiry.tzinfo is None:
+                        current_expiry = current_expiry.replace(tzinfo=timezone.utc)
+                    if current_expiry > starts_at:
+                        starts_at = current_expiry
+                expires_at = starts_at + timedelta(days=LICENSE_PLAN_DAYS[plan])
+                expires_iso = expires_at.isoformat()
+                conn.execute(
+                    """
+                    UPDATE accounts
+                    SET plan = ?, expires_at = ?, activated_key = NULL,
+                        activation_source = 'admin', updated_at = ?
+                    WHERE account_id = ?
+                    """,
+                    (plan, expires_iso, now_iso, account_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO admin_activations
+                        (activation_id, account_id, plan, expires_at, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (activation_id, account_id, plan, expires_iso, now_iso),
+                )
+
             row = conn.execute(
                 """
                 SELECT a.*, u.activated_at
@@ -666,11 +756,14 @@ def _license_status(account: Optional[dict[str, Any]]) -> dict[str, Any]:
     expires = datetime.fromisoformat(expires_raw)
     plan = account.get("plan")
     activated_key = str(account.get("activated_key") or "").strip().upper()
-    key_valid = False
-    if plan in LICENSE_PLAN_CODES and activated_key and LICENSE_SIGNING_SECRET:
-        expected = _license_key(str(account["account_id"]), plan)
-        key_valid = hmac.compare_digest(activated_key, expected)
-    active = key_valid and expires > datetime.now(timezone.utc)
+    if account.get("activation_source") == "admin":
+        entitlement_valid = True
+    else:
+        entitlement_valid = False
+        if plan in LICENSE_PLAN_CODES and activated_key and LICENSE_SIGNING_SECRET:
+            expected = _license_key(str(account["account_id"]), plan)
+            entitlement_valid = hmac.compare_digest(activated_key, expected)
+    active = entitlement_valid and expires > datetime.now(timezone.utc)
     return {
         "active": active,
         "plan": plan,
@@ -960,6 +1053,42 @@ async def generate_license(
     if plan not in LICENSE_PLAN_CODES:
         raise HTTPException(status_code=400, detail="Invalid plan.")
     return {"key": _license_key(account_id.strip(), plan), "plan": plan}
+
+
+@app.post("/api/admin/license/activate")
+async def admin_activate_license(
+    account_id: str = Form(...),
+    plan: str = Form(...),
+    activation_id: str = Form(...),
+    x_admin_secret: str = Header(default=""),
+) -> dict[str, Any]:
+    admin_secret = os.getenv("ADMIN_SECRET", "").strip()
+    if not admin_secret or not hmac.compare_digest(x_admin_secret, admin_secret):
+        raise HTTPException(status_code=401, detail="Admin authorization required.")
+    normalized_account_id = account_id.strip()
+    if not normalized_account_id:
+        raise HTTPException(status_code=400, detail="Account ID is required.")
+    if plan not in LICENSE_PLAN_CODES:
+        raise HTTPException(status_code=400, detail="Invalid plan.")
+    try:
+        normalized_activation_id = str(uuid.UUID(activation_id.strip()))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid activation ID.") from exc
+
+    updated_account = license_store.admin_activate(
+        normalized_account_id, plan, normalized_activation_id
+    )
+    status = _license_status(updated_account)
+    logger.info(
+        "Admin activation completed for plan %s through operation %s.",
+        plan,
+        normalized_activation_id,
+    )
+    return {
+        "ok": True,
+        "activation_id": normalized_activation_id,
+        "license": status,
+    }
 
 
 @app.post("/api/admin/license/revoke")

@@ -16,6 +16,19 @@ Set the backend `GOOGLE_CLIENT_ID` to the exact same OAuth client ID as
 `NEXT_PUBLIC_GOOGLE_CLIENT_ID` in the Vercel frontend project, then redeploy
 both services after changing either value.
 
+## License administration
+
+The Google Sheets Apps Script can activate a plan directly for an existing
+account through `/api/admin/license/activate`. Configure the backend URL and
+the Render `ADMIN_SECRET` in the Apps Script project properties, then select
+the customer's row and choose **Activate selected plan** from the license
+menu. The row must contain the customer's exact Google Account ID and plan.
+Keep one row per purchase; retrying the same row is safe and will not grant
+the plan twice. A new purchase stacks its duration onto any unexpired plan.
+
+The existing license-key activation flow remains available. Do not put
+`ADMIN_SECRET` or `LICENSE_SIGNING_SECRET` in the frontend or commit them.
+
 The Blueprint uses the Dockerfile to install FFmpeg and Khmer fonts, checks
 `/api/health`, and mounts a 1 GB persistent disk at `/app/storage`. Persistent
 disks require a paid Render web service. Generated/uploaded files are cleaned
