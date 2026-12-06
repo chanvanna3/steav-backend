@@ -43,6 +43,11 @@ default `veryfast` preset. It can shorten the final encoding step, with larger
 output files as a tradeoff. During encoding, job progress is updated from
 FFmpeg's reported output time.
 
+Burned Khmer subtitles are UTF-8 SRT rendered by FFmpeg's `subtitles` filter
+through libass, not `drawtext`. The Docker image installs libass, HarfBuzz, and
+Noto Sans Khmer; its build checks that the subtitles filter and Khmer font are
+available so Khmer vowel and subscript shaping is preserved.
+
 ## License administration
 
 The Google Sheets Apps Script can activate a plan directly for an existing

@@ -7,11 +7,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Install ffmpeg, Khmer fonts for subtitle burning (libass + HarfBuzz), and curl for healthchecks
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    libass9 \
+    libharfbuzz0b \
     fonts-khmeros \
     fonts-noto-core \
     fontconfig \
     curl \
-    && fc-cache -fv \
+    && fc-cache -f \
+    && ffmpeg -hide_banner -filters 2>&1 | grep -q 'subtitles.*libass' \
+    && fc-match -f '%{family}\n' 'Noto Sans Khmer' | grep -qi 'Noto Sans Khmer' \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
