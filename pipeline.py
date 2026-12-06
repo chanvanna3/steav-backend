@@ -154,7 +154,13 @@ async def run_subprocess(cmd: list[str], error_prefix: str) -> tuple[str, str]:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout_bytes, stderr_bytes = await process.communicate()
+    communication = asyncio.create_task(process.communicate())
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.shield(communication)
+    except asyncio.CancelledError:
+        await _terminate_subprocess(process)
+        await communication
+        raise
     stdout = stdout_bytes.decode("utf-8", errors="replace")
     stderr = stderr_bytes.decode("utf-8", errors="replace")
 
@@ -162,6 +168,23 @@ async def run_subprocess(cmd: list[str], error_prefix: str) -> tuple[str, str]:
         tail = "\n".join(stderr.strip().splitlines()[-12:])
         raise RuntimeError(f"{error_prefix} (exit {process.returncode}): {tail}")
     return stdout, stderr
+
+
+async def _terminate_subprocess(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is not None:
+        return
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(process.wait(), timeout=5)
+    except asyncio.TimeoutError:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await process.wait()
 
 
 async def _run_ffmpeg_with_progress(
@@ -190,8 +213,14 @@ async def _run_ffmpeg_with_progress(
 
     stdout_task = asyncio.create_task(read_progress())
     stderr_task = asyncio.create_task(process.stderr.read())
-    await asyncio.gather(stdout_task, stderr_task)
-    return_code = await process.wait()
+    readers = asyncio.gather(stdout_task, stderr_task)
+    try:
+        await asyncio.shield(readers)
+        return_code = await process.wait()
+    except asyncio.CancelledError:
+        await _terminate_subprocess(process)
+        await readers
+        raise
     stderr = stderr_task.result().decode("utf-8", errors="replace")
 
     if return_code != 0:

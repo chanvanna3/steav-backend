@@ -21,7 +21,6 @@ from typing import Any, Optional
 import aiofiles
 from dotenv import load_dotenv
 from fastapi import (
-    BackgroundTasks,
     FastAPI,
     File,
     Form,
@@ -276,6 +275,26 @@ class JobStore:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+
+    def get_job_account_id(self, job_id: str) -> Optional[str]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT account_id FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+        return str(row["account_id"]) if row and row["account_id"] else None
+
+    def get_active_job(self, account_id: str) -> Optional[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT job_id FROM jobs
+                WHERE account_id = ? AND status IN ('queued', 'processing')
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (account_id,),
+            ).fetchone()
+        return self.get_job(str(row["job_id"])) if row else None
 
     def delete_expired_jobs(self, max_age_hours: int) -> int:
         cutoff = time.time() - (max_age_hours * 3600)
@@ -667,6 +686,7 @@ request_rate_limiter = SlidingWindowRateLimiter(max_requests=3, window_seconds=6
 app_access_rate_limiter = SlidingWindowRateLimiter(max_requests=8, window_seconds=900)
 _active_dub_accounts_lock = threading.Lock()
 _active_dub_accounts: set[str] = set()
+_active_dub_jobs: dict[str, asyncio.Task[None]] = {}
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -989,6 +1009,15 @@ async def _run_dubbing_task(
                 "segments": result.segments,
             },
         )
+    except asyncio.CancelledError:
+        logger.info("Job %s was cancelled by its owner.", job_id)
+        job_store.update_job(
+            job_id,
+            status="cancelled",
+            stage="Cancelled",
+            error="Cancelled by user.",
+        )
+        raise
     except Exception as exc:
         logger.exception("Job %s failed: %s", job_id, exc)
         job_store.update_job(
@@ -1000,6 +1029,7 @@ async def _run_dubbing_task(
     finally:
         with _active_dub_accounts_lock:
             _active_dub_accounts.discard(account_id)
+            _active_dub_jobs.pop(job_id, None)
         # Remove temporary working files & raw upload immediately to save disk space
         if work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -1007,6 +1037,9 @@ async def _run_dubbing_task(
             uploaded_path.unlink(missing_ok=True)
         if logo_path and logo_path.exists():
             logo_path.unlink(missing_ok=True)
+        job = job_store.get_job(job_id)
+        if job and job["status"] == "cancelled":
+            (OUTPUTS_DIR / f"{job_id}_khmer.mp4").unlink(missing_ok=True)
 
 
 @app.get("/api/health")
@@ -1247,7 +1280,6 @@ async def revoke_license(
 
 @app.post("/api/dub")
 async def create_dub_job(
-    background_tasks: BackgroundTasks,
     authorization: str = Header(default=""),
     file: Optional[UploadFile] = File(default=None),
     video_url: Optional[str] = Form(default=None),
@@ -1432,17 +1464,97 @@ async def create_dub_job(
             )
         _active_dub_accounts.add(account_id)
 
-    record = job_store.create_job(job_id, account_id)
-    background_tasks.add_task(
-        _run_dubbing_task,
-        job_id,
-        account_id,
-        uploaded_path,
-        cleaned_url,
-        options,
-        logo_path,
-    )
+    try:
+        record = job_store.create_job(job_id, account_id)
+        task = asyncio.create_task(
+            _run_dubbing_task(
+                job_id,
+                account_id,
+                uploaded_path,
+                cleaned_url,
+                options,
+                logo_path,
+            )
+        )
+        with _active_dub_accounts_lock:
+            _active_dub_jobs[job_id] = task
+        await asyncio.sleep(0)
+    except Exception:
+        with _active_dub_accounts_lock:
+            _active_dub_accounts.discard(account_id)
+            _active_dub_jobs.pop(job_id, None)
+        if uploaded_path and uploaded_path.exists():
+            uploaded_path.unlink(missing_ok=True)
+        if logo_path and logo_path.exists():
+            logo_path.unlink(missing_ok=True)
+        raise
     return record
+
+
+@app.get("/api/jobs/active")
+async def get_active_dubbing_job(
+    authorization: str = Header(default=""),
+) -> Optional[dict[str, Any]]:
+    account = _require_authenticated_account(authorization)
+    account_id = str(account["account_id"])
+    job = job_store.get_active_job(account_id)
+    if not job:
+        return None
+
+    with _active_dub_accounts_lock:
+        task = _active_dub_jobs.get(job["job_id"])
+        if task is not None and not task.done():
+            return job
+        _active_dub_jobs.pop(job["job_id"], None)
+        _active_dub_accounts.discard(account_id)
+
+    job_store.update_job(
+        job["job_id"],
+        status="failed",
+        stage="Failed",
+        error="This job was interrupted and is no longer running. Please start it again.",
+    )
+    return None
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_dubbing_job(
+    job_id: str,
+    authorization: str = Header(default=""),
+) -> dict[str, Any]:
+    account = _require_authenticated_account(authorization)
+    account_id = str(account["account_id"])
+    if not job_id.isalnum():
+        raise HTTPException(status_code=400, detail="Invalid job ID.")
+
+    job = job_store.get_job(job_id)
+    if not job or job_store.get_job_account_id(job_id) != account_id:
+        raise HTTPException(status_code=404, detail="Dubbing job not found.")
+    if job["status"] not in {"queued", "processing"}:
+        return job
+
+    with _active_dub_accounts_lock:
+        task = _active_dub_jobs.get(job_id)
+        if task is None or task.done():
+            raise HTTPException(
+                status_code=409,
+                detail="This job is no longer running and cannot be cancelled.",
+            )
+        task.cancel()
+
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    with _active_dub_accounts_lock:
+        _active_dub_accounts.discard(account_id)
+        _active_dub_jobs.pop(job_id, None)
+
+    updated_job = job_store.get_job(job_id)
+    if not updated_job:
+        raise HTTPException(status_code=404, detail="Dubbing job not found.")
+    return updated_job
 
 
 @app.get("/api/status/{job_id}")

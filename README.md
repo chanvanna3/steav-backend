@@ -52,6 +52,14 @@ the plan twice. A new purchase stacks its duration onto any unexpired plan.
 The existing license-key activation flow remains available. Do not put
 `ADMIN_SECRET` or `LICENSE_SIGNING_SECRET` in the frontend or commit them.
 
+## Dubbing job cancellation
+
+The authenticated frontend can restore the account's active job with
+`GET /api/jobs/active` and cancel it with `POST /api/jobs/{job_id}/cancel`.
+Cancellation stops the running pipeline subprocesses and removes temporary
+inputs and partial output. If a server restart interrupted a job, the active
+job lookup marks it failed so the account can start another job.
+
 The Blueprint uses the Dockerfile to install FFmpeg and Khmer fonts, checks
 `/api/health`, and mounts a 1 GB persistent disk at `/app/storage`. Persistent
 disks require a paid Render web service. Generated/uploaded files are cleaned
