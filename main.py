@@ -430,6 +430,31 @@ class LicenseStore:
                     pass
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS account_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(account_id) REFERENCES accounts(account_id)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_account_sessions_account_id "
+                "ON account_sessions(account_id)"
+            )
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO account_sessions (session_id, account_id, created_at)
+                SELECT session_id, account_id, ?
+                FROM accounts
+                WHERE session_id IS NOT NULL AND TRIM(session_id) != ''
+                """,
+                (now,),
+            )
+            conn.execute("UPDATE accounts SET session_id = NULL WHERE session_id IS NOT NULL")
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS admin_activations (
                     activation_id TEXT PRIMARY KEY,
                     account_id TEXT NOT NULL,
@@ -441,14 +466,42 @@ class LicenseStore:
             )
             conn.commit()
 
-    def set_session(self, account_id: str, session_id: Optional[str]) -> None:
+    def add_session(self, account_id: str, session_id: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
+        expired_before = (
+            datetime.now(timezone.utc) - timedelta(seconds=SESSION_TTL_SECONDS)
+        ).isoformat()
         with self._lock, self._connect() as conn:
             conn.execute(
-                "UPDATE accounts SET session_id = ?, updated_at = ? WHERE account_id = ?",
-                (session_id, now, account_id),
+                "DELETE FROM account_sessions WHERE created_at < ?",
+                (expired_before,),
+            )
+            conn.execute(
+                """
+                INSERT INTO account_sessions (session_id, account_id, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (session_id, account_id, now),
             )
             conn.commit()
+
+    def remove_session(self, account_id: str, session_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM account_sessions WHERE account_id = ? AND session_id = ?",
+                (account_id, session_id),
+            )
+            conn.commit()
+
+    def has_session(self, account_id: str, session_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT session_id FROM account_sessions WHERE account_id = ?",
+                (account_id,),
+            ).fetchall()
+        return any(
+            hmac.compare_digest(str(row["session_id"]), session_id) for row in rows
+        )
 
     def set_revoked(self, account_id: str, revoked: bool) -> Optional[dict[str, Any]]:
         now = datetime.now(timezone.utc).isoformat()
@@ -457,6 +510,11 @@ class LicenseStore:
                 "UPDATE accounts SET revoked = ?, session_id = CASE WHEN ? = 1 THEN NULL ELSE session_id END, updated_at = ? WHERE account_id = ?",
                 (1 if revoked else 0, 1 if revoked else 0, now, account_id),
             )
+            if revoked:
+                conn.execute(
+                    "DELETE FROM account_sessions WHERE account_id = ?",
+                    (account_id,),
+                )
             row = conn.execute(
                 """
                 SELECT a.*, u.activated_at
@@ -817,12 +875,12 @@ def _require_authenticated_account(authorization: str) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="Account not found.")
     if account.get("revoked"):
         raise HTTPException(status_code=403, detail="This account has been suspended.")
-    stored_sid = str(account.get("session_id") or "")
-    if not stored_sid or not hmac.compare_digest(stored_sid, session_id):
+    if not license_store.has_session(account_id, session_id):
         raise HTTPException(
             status_code=401,
-            detail="Session ended (signed out or logged in on another device). Please sign in again.",
+            detail="Session ended. Please sign in again.",
         )
+    account["authenticated_session_id"] = session_id
     return account
 
 
@@ -1136,7 +1194,7 @@ async def auth_google(credential: str = Form(...)) -> dict[str, Any]:
     if account.get("revoked"):
         raise HTTPException(status_code=403, detail="This account has been suspended.")
     session_id = secrets.token_hex(16)
-    license_store.set_session(account_id, session_id)
+    license_store.add_session(account_id, session_id)
     session_token = _issue_session_token(account_id, session_id)
     status = _license_status(account)
     return {
@@ -1154,7 +1212,10 @@ async def auth_logout(
     authorization: str = Header(default=""),
 ) -> dict[str, Any]:
     account = _require_authenticated_account(authorization)
-    license_store.set_session(str(account["account_id"]), None)
+    license_store.remove_session(
+        str(account["account_id"]),
+        str(account["authenticated_session_id"]),
+    )
     return {"ok": True}
 
 

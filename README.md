@@ -32,6 +32,10 @@ Changing the configured passcode invalidates existing access sessions. This
 shared gate is separate from Google sign-in and license activation; those
 flows remain in place after the welcome screen.
 
+Google sign-in supports multiple browsers/devices for the same account. Signing
+out removes only that browser's session; suspending an account invalidates all
+of its sessions. The license remains attached to the Google Account ID.
+
 ## Video encoding
 
 The optional Fast Mode uses FFmpeg's `ultrafast` H.264 preset instead of the
